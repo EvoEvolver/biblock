@@ -5,13 +5,17 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 
 use crate::bibtex::{Record, render};
-use crate::catalog::BibliographicQuery;
+use crate::catalog::{BibliographicQuery, PreservedField, preserved_fields, preserving_record};
 use crate::integrity::content_hash;
 use crate::providers::{FetchedRecord, FetchedSearch};
 use crate::resolver::{self, ResolutionCandidate};
+use crate::typography;
 
 pub const SOURCE_FIELD: &str = "bibsource";
 pub const SOURCE_TYPE: &str = "bibsource";
+/// Present on receipts written with `--preserve-formatting`: a JSON object of the
+/// fields whose entry value is not the provider's value.
+pub const PRESERVE_FIELD: &str = "preserveformatting";
 
 pub const CONTROLLED_FIELDS: &[&str] = &[
     "title",
@@ -53,6 +57,9 @@ pub struct SourceSummary {
     pub provider_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub resolution: Option<ResolutionSummary>,
+    /// Entry fields that a preserving receipt kept although the provider lacks them.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub unconfirmed: Vec<String>,
     pub valid: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
@@ -132,6 +139,28 @@ pub fn provider_source_with_evidence(
     resolution_key: Option<&str>,
     selection_key: Option<&str>,
 ) -> Record {
+    build_provider_source(fetched, None, resolution_key, selection_key)
+}
+
+/// The receipt for a `--preserve-formatting` replacement of `current`.
+pub fn preserving_provider_source(
+    current: &Record,
+    fetched: &FetchedRecord,
+    resolution_key: Option<&str>,
+    selection_key: Option<&str>,
+) -> Record {
+    let replacement = preserving_record(current, &fetched.record);
+    let preserved = serde_json::to_string(&preserved_fields(&replacement, &fetched.record))
+        .expect("string fields are always serializable");
+    build_provider_source(fetched, Some(preserved), resolution_key, selection_key)
+}
+
+fn build_provider_source(
+    fetched: &FetchedRecord,
+    preserved: Option<String>,
+    resolution_key: Option<&str>,
+    selection_key: Option<&str>,
+) -> Record {
     let response_sha256 = sha256(&fetched.response);
     let projection = "literature-record-v1";
     let projection_sha256 = projection_hash(
@@ -152,6 +181,7 @@ pub fn provider_source_with_evidence(
         projection_sha256: Some(&projection_sha256),
         resolution_key,
         selection_key,
+        preserved: preserved.as_deref(),
     });
     let key = format!("bibsource:provider:{identity}");
     let mut fields = BTreeMap::from([
@@ -174,6 +204,9 @@ pub fn provider_source_with_evidence(
     }
     if let Some(selection_key) = selection_key {
         fields.insert("selection".to_owned(), selection_key.to_owned());
+    }
+    if let Some(preserved) = preserved {
+        fields.insert(PRESERVE_FIELD.to_owned(), preserved);
     }
     Record {
         entry_type: SOURCE_TYPE.to_owned(),
@@ -420,7 +453,13 @@ pub fn validate<'a>(record: &Record, records: &'a [Record]) -> Result<&'a str> {
         .with_context(|| format!("referenced provenance entry not found: {source_key}"))?;
     let kind = required(source, "kind")?;
     match kind {
-        "provider" => validate_provider(record, source, records)?,
+        "provider" => {
+            validate_provider(record, source, records)?;
+            // Retained fields are not provider-backed, so the entry is not verified.
+            if !unconfirmed_fields(source)?.is_empty() {
+                return Ok("provider-partial");
+            }
+        }
         "agent" => validate_actor(record, source, "agent")?,
         "human" => validate_actor(record, source, "human")?,
         "web" => validate_web(record, source)?,
@@ -481,6 +520,10 @@ pub fn summary(record: &Record, records: &[Record]) -> SourceSummary {
         provider: source.and_then(|source| source.fields.get("provider").cloned()),
         provider_id: source.and_then(|source| source.fields.get("providerid").cloned()),
         resolution,
+        unconfirmed: source
+            .filter(|_| validation.is_ok())
+            .and_then(|source| unconfirmed_fields(source).ok())
+            .unwrap_or_default(),
         valid: validation.is_ok(),
         error: validation.err().map(|error| format!("{error:#}")),
     }
@@ -593,6 +636,7 @@ fn validate_provider(record: &Record, source: &Record, records: &[Record]) -> Re
             projection_sha256: source.fields.get("projectionsha256").map(String::as_str),
             resolution_key: source.fields.get("resolution").map(String::as_str),
             selection_key: source.fields.get("selection").map(String::as_str),
+            preserved: source.fields.get(PRESERVE_FIELD).map(String::as_str),
         })
     );
     if source.entry_key != expected_key {
@@ -625,9 +669,10 @@ fn validate_provider(record: &Record, source: &Record, records: &[Record]) -> Re
     {
         bail!("BibTeX provider identity no longer matches provider receipt");
     }
-    if source.fields.contains_key("projectionsha256") {
+    if source.fields.contains_key("projectionsha256") || source.fields.contains_key(PRESERVE_FIELD)
+    {
         let expected = required_sha256(source, "projectionsha256")?;
-        let fields = CONTROLLED_FIELDS
+        let mut fields: BTreeMap<String, String> = CONTROLLED_FIELDS
             .iter()
             .filter_map(|field| {
                 record
@@ -636,11 +681,44 @@ fn validate_provider(record: &Record, source: &Record, records: &[Record]) -> Re
                     .map(|value| ((*field).to_owned(), value.clone()))
             })
             .collect();
+        // Swap each declared departure back to what the provider said, so that the
+        // result must still be exactly the recorded projection.
+        for (field, value) in preserved(source)? {
+            if fields.get(&field) != Some(&value.entry) {
+                bail!("BibTeX fields no longer match the recorded provider projection");
+            }
+            match value.provider {
+                Some(provider) => {
+                    if !typography::accepts(&field, &value.entry, &provider) {
+                        bail!("provider receipt preserves a non-typographic difference in {field}");
+                    }
+                    fields.insert(field, provider);
+                }
+                None => {
+                    fields.remove(&field);
+                }
+            }
+        }
         if projection_hash(&record.entry_type, &fields) != *expected {
             bail!("BibTeX fields no longer match the recorded provider projection");
         }
     }
     Ok(())
+}
+
+fn preserved(source: &Record) -> Result<BTreeMap<String, PreservedField>> {
+    source.fields.get(PRESERVE_FIELD).map_or_else(
+        || Ok(BTreeMap::new()),
+        |value| serde_json::from_str(value).context("invalid preserved fields in provider receipt"),
+    )
+}
+
+fn unconfirmed_fields(source: &Record) -> Result<Vec<String>> {
+    Ok(preserved(source)?
+        .into_iter()
+        .filter(|(_, value)| value.provider.is_none() && !value.entry.trim().is_empty())
+        .map(|(field, _)| field)
+        .collect())
 }
 
 fn validate_search(source: &Record) -> Result<()> {
@@ -869,6 +947,7 @@ struct ProviderIdentity<'a> {
     projection_sha256: Option<&'a str>,
     resolution_key: Option<&'a str>,
     selection_key: Option<&'a str>,
+    preserved: Option<&'a str>,
 }
 
 fn provider_identity(value: ProviderIdentity<'_>) -> String {
@@ -885,6 +964,7 @@ fn provider_identity(value: ProviderIdentity<'_>) -> String {
         projection_sha256,
         resolution_key,
         selection_key,
+        preserved,
     } = value;
     let mut identity = format!(
         "provider\0{provider}\0{provider_id}\0{request_url}\0{media_type}\0{projection}\0{tool_version}\0{response_sha256}"
@@ -908,6 +988,10 @@ fn provider_identity(value: ProviderIdentity<'_>) -> String {
     if let Some(selection_key) = selection_key {
         identity.push_str("\0selection\0");
         identity.push_str(selection_key);
+    }
+    if let Some(preserved) = preserved {
+        identity.push_str("\0preserveformatting\0");
+        identity.push_str(preserved);
     }
     sha256(identity.as_bytes())
 }
@@ -986,6 +1070,44 @@ fn sha256(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preserving_receipt_rejects_a_forged_non_typographic_difference() {
+        let current = Record {
+            entry_type: "article".to_owned(),
+            entry_key: "synthetic".to_owned(),
+            fields: BTreeMap::from([("title".to_owned(), "{A Study}".to_owned())]),
+        };
+        let fetched = FetchedRecord {
+            record: crate::providers::record_from_evidence(
+                "crossref",
+                "10.5555/synthetic",
+                br#"{"message":{"DOI":"10.5555/synthetic","type":"journal-article","title":["A Study"]}}"#,
+            )
+            .unwrap(),
+            request_url: "https://example.com/works".to_owned(),
+            media_type: "application/json".to_owned(),
+            response: b"response".to_vec(),
+            request_method: "GET".to_owned(),
+            request_body_sha256: None,
+        };
+        let validate_entry = |title: &str, source: &Record| {
+            let mut entry = preserving_record(&current, &fetched.record);
+            entry.fields.insert("title".to_owned(), title.to_owned());
+            entry
+                .fields
+                .insert(SOURCE_FIELD.to_owned(), source.entry_key.clone());
+            validate(&entry, std::slice::from_ref(source)).map(str::to_owned)
+        };
+        let source = preserving_provider_source(&current, &fetched, None, None);
+        assert_eq!(validate_entry("{A Study}", &source).unwrap(), "provider");
+
+        // Rewrite the receipt, including its identity, to bless another title.
+        let forged_value = source.fields[PRESERVE_FIELD].replace("{A Study}", "Invented");
+        let forged = build_provider_source(&fetched, Some(forged_value), None, None);
+        let error = validate_entry("Invented", &forged).unwrap_err();
+        assert!(error.to_string().contains("non-typographic"), "{error}");
+    }
 
     #[test]
     fn web_receipt_binds_url_and_entry_contents() {

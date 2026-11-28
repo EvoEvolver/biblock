@@ -39,8 +39,21 @@ pub fn names() -> &'static [&'static str] {
 }
 
 pub fn open(name: &str, mailto: Option<&str>) -> Result<Box<dyn LiteratureProvider>> {
+    open_with(name, mailto, false)
+}
+
+/// Open a provider. With `preserve_formatting`, Crossref markup is cleaned without
+/// losing character references such as `&amp;`.
+pub fn open_with(
+    name: &str,
+    mailto: Option<&str>,
+    preserve_formatting: bool,
+) -> Result<Box<dyn LiteratureProvider>> {
     match name.to_ascii_lowercase().as_str() {
-        DEFAULT_PROVIDER => Ok(Box::new(crossref::CrossrefProvider::new(mailto)?)),
+        DEFAULT_PROVIDER => Ok(Box::new(crossref::CrossrefProvider::new(
+            mailto,
+            preserve_formatting,
+        )?)),
         DOI_PROVIDER => Ok(Box::new(doi::DoiProvider::new()?)),
         OPENREVIEW_PROVIDER => Ok(Box::new(openreview::OpenReviewProvider::new()?)),
         _ => bail!(

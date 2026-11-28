@@ -224,7 +224,12 @@ pub fn report(file: &Path) -> Result<Diagnosis> {
         if entry_status == Status::Verified {
             continue;
         }
+        let unconfirmed = provenance::summary(record, &records).unconfirmed;
         let reason = match entry_status {
+            Status::Valid if !unconfirmed.is_empty() => format!(
+                "Provider evidence is consistent, but the provider record lacks these kept fields: {}; explicit human approval is required.",
+                unconfirmed.join(", ")
+            ),
             Status::Valid => "Consistent evidence is backed by an agent or web receipt; API verification or explicit human approval is still required.".to_owned(),
             Status::Stale => "Content changed after integrity or human approval was recorded; inspect the edit history and verify the current content again.".to_owned(),
             _ if hydration_failed => "The lockfile cannot be loaded; verification evidence is unavailable.".to_owned(),
@@ -239,6 +244,8 @@ pub fn report(file: &Path) -> Result<Diagnosis> {
             "proposal_adopt"
         } else if proposal_targets.contains(key) {
             "proposal_review"
+        } else if entry_status == Status::Valid && !unconfirmed.is_empty() {
+            "human_review"
         } else {
             recommended_path(record)
         };

@@ -8,7 +8,8 @@ use anyhow::{Context, Result, bail};
 use biblock_cli::bibtex::{Record, parse, render};
 use biblock_cli::catalog::{
     BibliographicQuery, Candidate, FieldChange, LiteratureIdentifier, LiteratureRecord,
-    PROVIDER_FIELD, PROVIDER_ID_FIELD, changes, title_search_query,
+    PROVIDER_FIELD, PROVIDER_ID_FIELD, changed_fields, preserving_record, record_changes,
+    replacement_record, title_search_query,
 };
 use biblock_cli::dedupe::{self, LocatedRecord};
 use biblock_cli::diagnosis;
@@ -23,6 +24,7 @@ use biblock_cli::provenance::{self, CONTROLLED_FIELDS, SOURCE_FIELD, SOURCE_TYPE
 use biblock_cli::providers::{self, DEFAULT_PROVIDER};
 use biblock_cli::resolver::{self, ResolutionReport};
 use biblock_cli::review;
+use clap::builder::BoolishValueParser;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use serde::Serialize;
 
@@ -408,6 +410,15 @@ struct ReviewArgs {
     /// Local port. Uses an available random port by default.
     #[arg(long, default_value_t = 0)]
     port: u16,
+    #[command(flatten)]
+    formatting: FormattingArgs,
+}
+
+#[derive(Args, Clone, Copy, Default)]
+struct FormattingArgs {
+    /// Keep your typography and never remove a field the provider lacks (such entries stay valid, not verified); clean new values for LaTeX.
+    #[arg(long, env = "BIBLOCK_PRESERVE_FORMATTING", value_parser = BoolishValueParser::new())]
+    preserve_formatting: bool,
 }
 
 #[derive(Args, Clone, Default)]
@@ -498,6 +509,8 @@ enum SourceCommand {
         search_limit: usize,
         #[arg(long, env = "BIBLOCK_MAILTO")]
         mailto: Option<String>,
+        #[command(flatten)]
+        formatting: FormattingArgs,
     },
     /// List installed literature metadata providers.
     Providers,
@@ -532,6 +545,8 @@ enum SourceCommand {
         /// Email sent to providers that support polite API identification.
         #[arg(long, env = "BIBLOCK_MAILTO")]
         mailto: Option<String>,
+        #[command(flatten)]
+        formatting: FormattingArgs,
         #[command(flatten)]
         history_write: HistoryWriteArgs,
     },
@@ -600,6 +615,8 @@ enum SourceCommand {
         compact: bool,
         #[arg(long, env = "BIBLOCK_MAILTO")]
         mailto: Option<String>,
+        #[command(flatten)]
+        formatting: FormattingArgs,
     },
     /// Plan provider replacements for explicitly selected BibTeX entries.
     Plan {
@@ -625,6 +642,8 @@ enum SourceCommand {
         /// Email sent to providers that support polite API identification.
         #[arg(long, env = "BIBLOCK_MAILTO")]
         mailto: Option<String>,
+        #[command(flatten)]
+        formatting: FormattingArgs,
     },
     /// Apply one exact provider record to one BibTeX entry.
     Apply {
@@ -662,6 +681,8 @@ enum SourceCommand {
         /// Email sent to providers that support polite API identification.
         #[arg(long, env = "BIBLOCK_MAILTO")]
         mailto: Option<String>,
+        #[command(flatten)]
+        formatting: FormattingArgs,
         #[command(flatten)]
         history_write: HistoryWriteArgs,
     },
@@ -975,7 +996,13 @@ fn run(cli: Cli) -> Result<u8> {
                 })
             }
         }
-        Command::Review(args) => review::run(&args.file, args.port, !args.no_open, args.threshold),
+        Command::Review(args) => review::run(
+            &args.file,
+            args.port,
+            !args.no_open,
+            args.threshold,
+            args.formatting.preserve_formatting,
+        ),
         Command::Inspect(args) => {
             let InspectArgs {
                 files,
@@ -1028,6 +1055,7 @@ fn run_source(command: SourceCommand) -> Result<u8> {
             min_score,
             search_limit,
             mailto,
+            formatting,
         } => {
             print_serializable(
                 &proposal::create_provider(
@@ -1040,6 +1068,7 @@ fn run_source(command: SourceCommand) -> Result<u8> {
                     min_score,
                     search_limit,
                     mailto.as_deref(),
+                    formatting.preserve_formatting,
                 )?,
                 false,
             )?;
@@ -1069,6 +1098,7 @@ fn run_source(command: SourceCommand) -> Result<u8> {
             reviewed,
             compact,
             mailto,
+            formatting,
             history_write,
         } => run_verify(
             &file,
@@ -1080,6 +1110,7 @@ fn run_source(command: SourceCommand) -> Result<u8> {
             reviewed.as_deref(),
             compact,
             mailto.as_deref(),
+            formatting.preserve_formatting,
             &history_write,
         ),
         SourceCommand::Web {
@@ -1132,11 +1163,13 @@ fn run_source(command: SourceCommand) -> Result<u8> {
             min_score,
             compact,
             mailto,
+            formatting,
         } => {
             let source = read_file(&file)?;
             let records = parse(&source)?;
             let selected = select_records(&records, merge_keys(key, keys_from)?, all)?;
-            let backend = providers::open(&provider, mailto.as_deref())?;
+            let preserve = formatting.preserve_formatting;
+            let backend = providers::open_with(&provider, mailto.as_deref(), preserve)?;
             let mut rows = Vec::new();
             for record in selected {
                 let query = title_query(record);
@@ -1169,6 +1202,7 @@ fn run_source(command: SourceCommand) -> Result<u8> {
                                         score: candidate.score,
                                         record: fetched.record,
                                     },
+                                    preserve,
                                 );
                                 Ok(MatchCandidate {
                                     adoptable: candidate
@@ -1211,7 +1245,9 @@ fn run_source(command: SourceCommand) -> Result<u8> {
             limit,
             compact,
             mailto,
+            formatting,
         } => {
+            let preserve = formatting.preserve_formatting;
             let source = read_file(&file)?;
             let records = parse(&source)?;
             let selected = select_records(&records, merge_keys(key, keys_from)?, all)?;
@@ -1221,7 +1257,7 @@ fn run_source(command: SourceCommand) -> Result<u8> {
             for record in selected {
                 let (provider_name, stored_id) = source_identity(record, provider.as_deref());
                 if !backends.contains_key(&provider_name) {
-                    match providers::open(&provider_name, mailto.as_deref()) {
+                    match providers::open_with(&provider_name, mailto.as_deref(), preserve) {
                         Ok(backend) => {
                             backends.insert(provider_name.clone(), backend);
                         }
@@ -1326,6 +1362,7 @@ fn run_source(command: SourceCommand) -> Result<u8> {
                                     score: None,
                                     record: fetched.record,
                                 },
+                                preserve,
                             )],
                         }),
                         Err(error) => {
@@ -1355,7 +1392,7 @@ fn run_source(command: SourceCommand) -> Result<u8> {
                             candidates: search
                                 .candidates
                                 .into_iter()
-                                .map(|candidate| planned_candidate(record, candidate))
+                                .map(|candidate| planned_candidate(record, candidate, preserve))
                                 .collect(),
                         }),
                         Err(error) => rows.push(PlanRow {
@@ -1386,8 +1423,10 @@ fn run_source(command: SourceCommand) -> Result<u8> {
             in_place,
             add_integrity,
             mailto,
+            formatting,
             history_write,
         } => {
+            let preserve = formatting.preserve_formatting;
             let source = read_file(&file)?;
             let records = parse(&source)?;
             let record = records
@@ -1447,7 +1486,7 @@ fn run_source(command: SourceCommand) -> Result<u8> {
                 .context(
                     "no exact provider id or uniquely resolved DOI; use source plan/resolve, then pass --id",
                 )?;
-            let backend = providers::open(&provider_name, mailto.as_deref())?;
+            let backend = providers::open_with(&provider_name, mailto.as_deref(), preserve)?;
             let selection_evidence = if let Some(actor) = selected_by.as_deref() {
                 let selected_id = explicit_id
                     .as_deref()
@@ -1504,7 +1543,7 @@ fn run_source(command: SourceCommand) -> Result<u8> {
                 }
             }
             let provider_id = fetched.record.id.clone();
-            let replacement = biblock_cli::catalog::proposed_record(record, &fetched.record);
+            let replacement = replacement_record(record, &fetched.record, preserve);
             if proposal_hash
                 .as_ref()
                 .is_some_and(|expected| hash(&replacement).ok().as_ref() != Some(expected))
@@ -1520,6 +1559,7 @@ fn run_source(command: SourceCommand) -> Result<u8> {
                 resolution_candidate.as_ref(),
                 selection_evidence.as_ref(),
                 add_integrity,
+                preserve,
             )?;
             if in_place {
                 commit_edit(&file, &source, &output, "source-apply", &history_write)?;
@@ -1534,6 +1574,16 @@ fn run_source(command: SourceCommand) -> Result<u8> {
                         "; review it before adding integrity"
                     }
                 );
+                if preserve {
+                    let records = parse(&output)?;
+                    if let Some(note) = records
+                        .iter()
+                        .find(|record| record.entry_key == key)
+                        .and_then(|record| unconfirmed_note(record, &records))
+                    {
+                        eprintln!("{key}: {note}");
+                    }
+                }
             } else {
                 print!("{}", history::clean_source(&output)?);
             }
@@ -1685,6 +1735,7 @@ fn run_verify(
     reviewed: Option<&Path>,
     compact: bool,
     mailto: Option<&str>,
+    preserve_formatting: bool,
     history_write: &HistoryWriteArgs,
 ) -> Result<u8> {
     if provider_order.is_empty() {
@@ -1694,7 +1745,8 @@ fn run_verify(
     for name in provider_order {
         let normalized = name.to_ascii_lowercase();
         if !backends.contains_key(&normalized) {
-            backends.insert(normalized.clone(), providers::open(&normalized, mailto)?);
+            let backend = providers::open_with(&normalized, mailto, preserve_formatting)?;
+            backends.insert(normalized.clone(), backend);
         }
     }
 
@@ -1853,7 +1905,7 @@ fn run_verify(
                                 .and_then(|rows| rows.first())
                                 .context("reviewed report has no exact replacement for this key")?;
                             let after =
-                                biblock_cli::catalog::proposed_record(&record, &fetched.record);
+                                replacement_record(&record, &fetched.record, preserve_formatting);
                             if candidate["baseline_hash"].as_str() != Some(hash(&record)?.as_str())
                                 || candidate["proposal_hash"].as_str()
                                     != Some(hash(&after)?.as_str())
@@ -1873,6 +1925,7 @@ fn run_verify(
                                 .and_then(|report| report.exact_candidate().ok()),
                             None,
                             true,
+                            preserve_formatting,
                         ) {
                             Ok((updated, _)) => {
                                 let updated_records = parse(&updated)?;
@@ -1883,6 +1936,7 @@ fn run_verify(
                                 let verified =
                                     status(updated_record, &updated_records)? == Status::Verified;
                                 needs_review |= !verified;
+                                let note = unconfirmed_note(updated_record, &updated_records);
                                 output = updated;
                                 rows.push(VerifyRow {
                                     id: key.clone(),
@@ -1895,7 +1949,7 @@ fn run_verify(
                                     },
                                     provider: Some(normalized),
                                     provider_id: Some(provider_id),
-                                    error: None,
+                                    error: note,
                                     resolution: resolution.clone(),
                                     candidates: vec![planned_candidate(
                                         &record,
@@ -1903,6 +1957,7 @@ fn run_verify(
                                             score: None,
                                             record: fetched.record.clone(),
                                         },
+                                        preserve_formatting,
                                     )],
                                 });
                                 applied = true;
@@ -1977,7 +2032,7 @@ fn run_verify(
                     candidates: search
                         .candidates
                         .into_iter()
-                        .map(|candidate| planned_candidate(&record, candidate))
+                        .map(|candidate| planned_candidate(&record, candidate, preserve_formatting))
                         .collect(),
                 });
             }
@@ -2023,6 +2078,7 @@ fn reconcile_fetched(
     resolution_candidate: Option<&resolver::ResolutionCandidate>,
     selection_evidence: Option<&SelectionEvidence>,
     add_integrity: bool,
+    preserve_formatting: bool,
 ) -> Result<(String, String)> {
     if let Some(candidate) = resolution_candidate
         && candidate.kind == "doi"
@@ -2037,14 +2093,30 @@ fn reconcile_fetched(
     let resolution_source = resolution_candidate
         .map(provenance::resolution_source)
         .transpose()?;
-    let provider_source = provenance::provider_source_with_evidence(
-        fetched,
-        resolution_source
-            .as_ref()
-            .map(|source| source.entry_key.as_str()),
-        selection_evidence.map(|evidence| evidence.selection.entry_key.as_str()),
-    );
-    let mut fields = fetched.record.bibtex_fields();
+    let resolution_key = resolution_source
+        .as_ref()
+        .map(|source| source.entry_key.as_str());
+    let selection_key = selection_evidence.map(|evidence| evidence.selection.entry_key.as_str());
+    let (provider_source, mut fields, controlled) = if preserve_formatting {
+        let records = parse(source)?;
+        let current = records
+            .iter()
+            .find(|record| record.entry_key == key)
+            .with_context(|| format!("citation key not found: {key}"))?;
+        let replacement = preserving_record(current, &fetched.record);
+        (
+            provenance::preserving_provider_source(current, fetched, resolution_key, selection_key),
+            changed_fields(current, &replacement),
+            // A preserving replacement never removes a field.
+            &[][..],
+        )
+    } else {
+        (
+            provenance::provider_source_with_evidence(fetched, resolution_key, selection_key),
+            fetched.record.bibtex_fields(),
+            CONTROLLED_FIELDS,
+        )
+    };
     fields.insert(SOURCE_FIELD.to_owned(), provider_source.entry_key.clone());
     let without_approval = update_entry_fields_exact(
         source,
@@ -2058,7 +2130,7 @@ fn reconcile_fetched(
         key,
         fetched.record.bibtex_type(),
         &fields,
-        CONTROLLED_FIELDS,
+        controlled,
     )?;
     let mut records =
         parse(&output).context("provider update produced invalid BibTeX; file was not changed")?;
@@ -2086,16 +2158,31 @@ fn identifier_from_bibtex_fields(
     resolver::identifier_from_record(record)
 }
 
-fn planned_candidate(record: &Record, candidate: Candidate) -> PlannedCandidate {
+/// Explain why a preserving replacement is valid but not verified.
+fn unconfirmed_note(record: &Record, records: &[Record]) -> Option<String> {
+    let fields = provenance::summary(record, records).unconfirmed;
+    (!fields.is_empty()).then(|| {
+        format!(
+            "kept fields the provider record lacks ({}); human review required",
+            fields.join(", ")
+        )
+    })
+}
+
+fn planned_candidate(
+    record: &Record,
+    candidate: Candidate,
+    preserve_formatting: bool,
+) -> PlannedCandidate {
     let similarity = dedupe::literature_similarity(record, &candidate.record);
-    let proposed = biblock_cli::catalog::proposed_record(record, &candidate.record);
-    let proposed = proposal::clean_record(&proposed).expect("serializable bibliography record");
+    let replacement = replacement_record(record, &candidate.record, preserve_formatting);
+    let proposed = proposal::clean_record(&replacement).expect("serializable bibliography record");
     PlannedCandidate {
         provider_score: candidate.score,
         match_score: similarity.map(|value| value.score),
         title_score: similarity.map(|value| value.title_score),
         author_score: similarity.map(|value| value.author_score),
-        changes: changes(record, &candidate.record),
+        changes: record_changes(record, &replacement),
         record: candidate.record,
         baseline_hash: hash(record).expect("serializable bibliography record"),
         proposal_hash: hash(&proposed).expect("serializable bibliography record"),

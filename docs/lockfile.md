@@ -180,6 +180,18 @@ projection, and projection hash. The current provider-controlled BibTeX fields
 must match that projection. Built-in providers include Crossref, DOI content
 negotiation, and public OpenReview notes.
 
+A receipt written with `--preserve-formatting` also has a `preserveformatting`
+object, covered by the receipt identity. It is empty when the entry matches the
+projection exactly. Otherwise it maps each departing field to the `entry` value
+and the `provider` value, where `null` means the provider record lacks the field.
+Validation requires the entry to hold each `entry` value, accepts a provider value
+only if the difference is typographic or the entry holds its cleaned LaTeX form,
+and requires the projection hash to match once the provider values are put back.
+Any non-empty kept field with a `null` provider value makes the entry `valid`
+rather than `verified`. For Crossref, this mode also decodes character references
+before projecting. Releases that predate the option reject such receipts, and
+reject a whole lockfile that holds a proposal made with it.
+
 When a URL was resolved first, the provider receipt links to resolution evidence
 containing the original and final URLs, matched identifier, signals, and any
 network-response hash. When a search candidate was selected, it also links to the

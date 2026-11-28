@@ -9,7 +9,7 @@ use sha2::{Digest, Sha256};
 
 use crate::bibtex::{Record, parse};
 use crate::history;
-use crate::integrity::{hash, replace_entry};
+use crate::integrity::{hash, replace_entry, update_entry_fields_exact};
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -63,6 +63,17 @@ pub struct ProviderEvidence {
     pub threshold: f64,
 }
 
+impl ProviderEvidence {
+    /// The frozen receipt says which projection rule built the replacement.
+    fn preserves_formatting(&self) -> bool {
+        self.sources.last().is_some_and(|source| {
+            source
+                .fields
+                .contains_key(crate::provenance::PRESERVE_FIELD)
+        })
+    }
+}
+
 impl Proposal {
     pub fn id(&self) -> Result<String> {
         let bytes = serde_json::to_vec(&(
@@ -109,9 +120,10 @@ impl Proposal {
         if let Some(provider) = &self.provider {
             if !provider.threshold.is_finite()
                 || !(0.0..=1.0).contains(&provider.threshold)
-                || clean_record(&crate::catalog::proposed_record(
+                || clean_record(&crate::catalog::replacement_record(
                     &self.before,
                     &provider.record,
+                    provider.preserves_formatting(),
                 ))? != self.after
             {
                 bail!("provider proposal does not match the frozen API projection");
@@ -354,7 +366,15 @@ fn prepared(expected: &str, proposal: &Proposal) -> Result<String> {
                 .clone(),
         );
     }
-    let mut output = replace_entry(expected, &record)?;
+    let mut output = if proposal
+        .provider
+        .as_ref()
+        .is_some_and(ProviderEvidence::preserves_formatting)
+    {
+        rewrite_changed_fields(expected, &record)?
+    } else {
+        replace_entry(expected, &record)?
+    };
     if let Some(provider) = &proposal.provider {
         for source in &provider.sources {
             output = crate::provenance::append_source(&output, source, &parse(&output)?)?;
@@ -367,6 +387,35 @@ fn prepared(expected: &str, proposal: &Proposal) -> Result<String> {
         )?;
     }
     Ok(output)
+}
+
+/// Reach the same record as [`replace_entry`] while leaving the source text of
+/// unchanged fields, including macros and quoting, as the user wrote it.
+fn rewrite_changed_fields(source: &str, replacement: &Record) -> Result<String> {
+    let current = parse(source)?
+        .into_iter()
+        .find(|record| record.entry_key == replacement.entry_key)
+        .context("proposal target no longer exists")?;
+    let changed = replacement
+        .fields
+        .iter()
+        .filter(|(field, value)| current.fields.get(*field) != Some(*value))
+        .map(|(field, value)| (field.clone(), value.clone()))
+        .collect();
+    // Only superseded workflow fields are absent from a preserving replacement.
+    let dropped: Vec<&str> = current
+        .fields
+        .keys()
+        .filter(|field| !replacement.fields.contains_key(*field))
+        .map(String::as_str)
+        .collect();
+    update_entry_fields_exact(
+        source,
+        &replacement.entry_key,
+        &replacement.entry_type,
+        &changed,
+        &dropped,
+    )
 }
 
 pub fn adopt(file: &Path, id: &str, agent: &str, reviewed: bool) -> Result<()> {
@@ -418,6 +467,7 @@ pub fn create_provider(
     threshold: f64,
     limit: usize,
     mailto: Option<&str>,
+    preserve_formatting: bool,
 ) -> Result<ProposalView> {
     if !history::status(file, None)?.valid {
         bail!("lockfile is not current; inspect diagnosis before proposing");
@@ -434,7 +484,7 @@ pub fn create_provider(
             .as_ref()
             .context("missing entry snapshot; synchronize lockfile first")?,
     )?;
-    let backend = crate::providers::open(provider_name, mailto)?;
+    let backend = crate::providers::open_with(provider_name, mailto, preserve_formatting)?;
     let query = crate::catalog::title_search_query(&before);
     let search = backend.search(&query, limit)?;
     let fetched = backend.lookup(&crate::catalog::LiteratureIdentifier::ProviderId(id.into()))?;
@@ -449,12 +499,21 @@ pub fn create_provider(
         "agent-proposal",
         None,
     )?;
-    let receipt = crate::provenance::provider_source_with_evidence(
-        &fetched,
-        None,
-        Some(&selection.entry_key),
-    );
-    let after = clean_record(&crate::catalog::proposed_record(&before, &fetched.record))?;
+    let receipt = if preserve_formatting {
+        crate::provenance::preserving_provider_source(
+            &before,
+            &fetched,
+            None,
+            Some(&selection.entry_key),
+        )
+    } else {
+        crate::provenance::provider_source_with_evidence(&fetched, None, Some(&selection.entry_key))
+    };
+    let after = clean_record(&crate::catalog::replacement_record(
+        &before,
+        &fetched.record,
+        preserve_formatting,
+    ))?;
     let proposal = Proposal {
         target: key.into(),
         agent: agent.trim().into(),

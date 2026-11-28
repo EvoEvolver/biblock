@@ -203,6 +203,11 @@ adopt a sufficiently matching, unambiguous candidate after reading it. Adoption
 uses the frozen API evidence without another lookup and grants provider-backed
 `verified` status, not a fabricated human approval.
 
+Provider values replace your fields by default. Pass `--preserve-formatting` (or
+set `BIBLOCK_PRESERVE_FORMATTING=true`) to keep your braces, TeX accents, page
+dashes and any field the provider lacks; see
+[Keep your own formatting](docs/workflows.md#keep-your-own-formatting).
+
 The CLI includes the agent workflow and review boundaries in `biblock --help`,
 `biblock source propose --help`, and `biblock proposal adopt --help`.
 No separate agent skill is required.

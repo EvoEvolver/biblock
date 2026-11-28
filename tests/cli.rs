@@ -2224,6 +2224,332 @@ fn apply_extracts_doi_from_a_nonstandard_bibtex_field() {
     assert!(lock_text.contains("\"provider\": \"doi\""));
 }
 
+// One synthetic entry that differs from its provider record in every typographic way.
+const TYPOGRAPHY_ENTRY: &str = r#"@string{venue = {Journal of {Invented} Results}}
+
+@article{synthetic,
+  title = {{A Study of Th{\'{\i}}ngs and \emph{Stuff}}},
+  author = {K{\"a}stner, Zo{\"e}},
+  journal = venue,
+  booktitle = {Kept Booktitle},
+  pages = {147--169},
+  volume = {12},
+  number = "3",
+  year = 2020,
+  doi = {10.5555/Synthetic.1},
+}
+"#;
+
+const TYPOGRAPHY_WORK: &str = r#"{"message":{"DOI":"10.5555/synthetic.1","type":"journal-article","title":["A Study of Thíngs and <i>Stuff</i>*"],"author":[{"family":"Kästner","given":"Zoë"}],"container-title":["JOURNAL OF INVENTED RESULTS"],"publisher":"<scp>R&amp;D</scp> 100% Press_#1 & Co","page":"147-169","issued":{"date-parts":[[2020]]}}}"#;
+
+const TYPOGRAPHY_SEARCH: &str = r#"{"message":{"items":[{"DOI":"10.5555/synthetic.1","type":"journal-article","title":["A Study of Thíngs and <i>Stuff</i>*"],"author":[{"family":"Kästner","given":"Zoë"}]}]}}"#;
+
+// Exactly what biblock 0.12.0 writes for the entry and record above.
+const PROVIDER_FORMATTED: &str = r#"@string{venue = {Journal of {Invented} Results}}
+
+@article{synthetic,
+  title = {A Study of Thíngs and Stuff*},
+  author = {Kästner, Zoë},
+  journal = {JOURNAL OF INVENTED RESULTS},
+  pages = {147-169},
+  year = {2020},
+  doi = {10.5555/synthetic.1},
+  publisher = {<scp>R&amp;D</scp> 100% Press_#1 & Co},
+}
+
+
+"#;
+
+const PRESERVED_FORMATTED: &str = r#"@string{venue = {Journal of {Invented} Results}}
+
+@article{synthetic,
+  title = {{A Study of Th{\'{\i}}ngs and \emph{Stuff}}},
+  author = {K{\"a}stner, Zo{\"e}},
+  journal = venue,
+  booktitle = {Kept Booktitle},
+  pages = {147--169},
+  volume = {12},
+  number = "3",
+  year = 2020,
+  doi = {10.5555/Synthetic.1},
+  publisher = {R\&D 100\% Press\_\#1 \& Co},
+}
+
+
+"#;
+
+fn typography_command(base: &str) -> Command {
+    let mut command = Command::cargo_bin("biblock").unwrap();
+    command
+        .env_remove("BIBLOCK_PRESERVE_FORMATTING")
+        .env("BIBLOCK_CROSSREF_API_BASE", base);
+    command
+}
+
+fn typography_file() -> (tempfile::TempDir, PathBuf) {
+    let directory = tempfile::tempdir().unwrap();
+    let file = directory.path().join("refs.bib");
+    fs::write(&file, TYPOGRAPHY_ENTRY).unwrap();
+    (directory, file)
+}
+
+fn provider_receipt(lock: &serde_json::Value) -> &serde_json::Value {
+    lock["sources"]
+        .as_object()
+        .unwrap()
+        .values()
+        .find(|source| source["kind"] == "provider")
+        .unwrap()
+}
+
+fn apply_typography(file: &Path, setting: Option<&str>, flag: bool) -> assert_cmd::assert::Assert {
+    let mut command = typography_command(&mock_crossref(TYPOGRAPHY_WORK));
+    if let Some(setting) = setting {
+        command.env("BIBLOCK_PRESERVE_FORMATTING", setting);
+    }
+    command.args(["source", "apply"]).arg(file).args([
+        "--key",
+        "synthetic",
+        "--add-integrity",
+        "--in-place",
+    ]);
+    if flag {
+        command.arg("--preserve-formatting");
+    }
+    command.assert().success()
+}
+
+#[test]
+fn provider_formatting_is_unchanged_unless_preservation_is_requested() {
+    for setting in [None, Some("false"), Some("0")] {
+        let (_directory, file) = typography_file();
+        apply_typography(&file, setting, false)
+            .stderr(predicate::str::contains("human review").not());
+        assert_eq!(fs::read_to_string(&file).unwrap(), PROVIDER_FORMATTED);
+        let lock = read_lock(&file);
+        assert!(provider_receipt(&lock).get("preserveformatting").is_none());
+        typography_command("")
+            .args(["integrity", "status"])
+            .arg(&file)
+            .assert()
+            .success()
+            .stdout("verified\tsynthetic\tprovider\n");
+    }
+}
+
+#[test]
+fn preserve_formatting_keeps_typography_and_unprovided_fields() {
+    for (setting, flag) in [(Some("true"), false), (None, true)] {
+        let (_directory, file) = typography_file();
+        let applied = apply_typography(&file, setting, flag);
+        assert_eq!(fs::read_to_string(&file).unwrap(), PRESERVED_FORMATTED);
+        applied.stderr(predicate::str::contains(
+            "kept fields the provider record lacks (booktitle, number, volume)",
+        ));
+
+        // The receipt says the option was used and what it kept or rewrote.
+        let lock = read_lock(&file);
+        let kept = &provider_receipt(&lock)["preserveformatting"];
+        assert_eq!(kept["pages"]["entry"], "147--169");
+        assert_eq!(kept["pages"]["provider"], "147-169");
+        assert_eq!(kept["volume"]["entry"], "12");
+        assert!(kept["volume"]["provider"].is_null());
+        assert_eq!(kept["publisher"]["entry"], r"R\&D 100\% Press\_\#1 \& Co");
+        assert_eq!(kept["publisher"]["provider"], "R&D 100% Press_#1 & Co");
+        assert!(kept.get("year").is_none());
+
+        // Fields the provider never supplied do not become provider-verified.
+        typography_command("")
+            .args(["integrity", "status"])
+            .arg(&file)
+            .assert()
+            .code(3)
+            .stdout("valid\tsynthetic\tprovider\n");
+        let output = typography_command("")
+            .arg("diagnosis")
+            .arg(&file)
+            .assert()
+            .code(3)
+            .get_output()
+            .stdout
+            .clone();
+        let report: serde_json::Value = serde_json::from_slice(&output).unwrap();
+        assert_eq!(report["pending"][0]["recommended_path"], "human_review");
+        assert!(
+            report["pending"][0]["reason"]
+                .as_str()
+                .unwrap()
+                .contains("booktitle, number, volume")
+        );
+    }
+}
+
+#[test]
+fn preserve_formatting_receipts_cannot_reseal_edited_values() {
+    let (_directory, file) = typography_file();
+    apply_typography(&file, Some("true"), false);
+    let applied = fs::read_to_string(&file).unwrap();
+    for (from, to) in [
+        ("volume = {12}", "volume = {13}"),
+        ("147--169", "147-169"),
+        ("booktitle = {Kept Booktitle},", ""),
+    ] {
+        assert!(applied.contains(from));
+        fs::write(&file, applied.replace(from, to)).unwrap();
+        typography_command("")
+            .args(["integrity", "add"])
+            .arg(&file)
+            .args(["--key", "synthetic", "--source", "provider", "--in-place"])
+            .assert()
+            .code(2)
+            .stderr(predicate::str::contains(
+                "no longer match the recorded provider projection",
+            ));
+    }
+}
+
+#[test]
+fn preserve_formatting_verifies_typography_only_differences() {
+    let directory = tempfile::tempdir().unwrap();
+    let file = directory.path().join("refs.bib");
+    let original = r#"@article{synthetic,
+  title = {{A Study of {DNA}}},
+  author = {K{\"a}stner, Zo{\"e}},
+  pages = {147--169},
+  year = {2020},
+  doi = {10.5555/Synthetic.1},
+}
+"#;
+    fs::write(&file, original).unwrap();
+    let work = r#"{"message":{"DOI":"10.5555/synthetic.1","type":"journal-article","title":["A study of <i>DNA</i>*"],"author":[{"family":"Kästner","given":"Zoë"}],"page":"147-169","issued":{"date-parts":[[2020]]}}}"#;
+    let output = typography_command(&mock_crossref(work))
+        .env("BIBLOCK_PRESERVE_FORMATTING", "true")
+        .args(["source", "verify"])
+        .arg(&file)
+        .args(["--all", "--providers", "crossref", "--in-place"])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let report: serde_json::Value = serde_json::from_slice(&output).unwrap();
+    assert_eq!(report[0]["status"], "verified");
+    assert!(report[0]["error"].is_null());
+    assert_eq!(report[0]["candidates"][0]["changes"], serde_json::json!([]));
+    let written = fs::read_to_string(&file).unwrap();
+    assert_eq!(written.trim_end(), original.trim_end());
+    typography_command("")
+        .args(["integrity", "status"])
+        .arg(&file)
+        .assert()
+        .success()
+        .stdout("verified\tsynthetic\tprovider\n");
+}
+
+#[test]
+fn preserve_formatting_binds_reviewed_previews() {
+    let (directory, file) = typography_file();
+    let base = mock_crossref_many(vec![TYPOGRAPHY_WORK; 3]);
+    let output = typography_command(&base)
+        .env("BIBLOCK_PRESERVE_FORMATTING", "true")
+        .args(["source", "verify"])
+        .arg(&file)
+        .args(["--all", "--providers", "crossref"])
+        .assert()
+        .code(3)
+        .get_output()
+        .stdout
+        .clone();
+    let report: serde_json::Value = serde_json::from_slice(&output).unwrap();
+    let changes = report[0]["candidates"][0]["changes"].as_array().unwrap();
+    assert_eq!(changes.len(), 1, "{changes:?}");
+    assert_eq!(changes[0]["field"], "publisher");
+    let preview = directory.path().join("preview.json");
+    fs::write(&preview, output).unwrap();
+
+    // A preview made with preservation cannot authorize a write without it.
+    let verify = [
+        "--all",
+        "--providers",
+        "crossref",
+        "--in-place",
+        "--reviewed",
+    ];
+    typography_command(&base)
+        .args(["source", "verify"])
+        .arg(&file)
+        .args(verify)
+        .arg(&preview)
+        .assert()
+        .code(2)
+        .stderr(predicate::str::contains("changed since dry run"));
+    assert_eq!(fs::read_to_string(&file).unwrap(), TYPOGRAPHY_ENTRY);
+    typography_command(&base)
+        .env("BIBLOCK_PRESERVE_FORMATTING", "true")
+        .args(["source", "verify"])
+        .arg(&file)
+        .args(verify)
+        .arg(&preview)
+        .assert()
+        .code(3)
+        .stdout(predicate::str::contains("needs-review"));
+    assert_eq!(fs::read_to_string(&file).unwrap(), PRESERVED_FORMATTED);
+}
+
+#[test]
+fn preserving_proposals_freeze_the_option_and_adopt_without_it() {
+    let (_directory, file) = typography_file();
+    history::sync(&file, None, false, false, None).unwrap();
+    history::approve(&file, &BTreeSet::from(["synthetic".into()]), Some("Alice")).unwrap();
+    let base = mock_crossref_many(vec![TYPOGRAPHY_SEARCH, TYPOGRAPHY_WORK]);
+    let output = typography_command(&base)
+        .env("BIBLOCK_PRESERVE_FORMATTING", "true")
+        .args(["source", "propose"])
+        .arg(&file)
+        .args(["--key", "synthetic", "--id", "10.5555/synthetic.1"])
+        // Title scoring does not decode TeX accents, so lower the threshold here.
+        .args(["--agent", "codex", "--min-score", "0.4"])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let proposal: serde_json::Value = serde_json::from_slice(&output).unwrap();
+    let id = proposal["id"].as_str().unwrap();
+    assert_eq!(proposal["after"]["fields"]["pages"], "147--169");
+    assert_eq!(proposal["after"]["fields"]["volume"], "12");
+    assert_eq!(proposal["comparison"].as_array().unwrap().len(), 1);
+    assert!(proposal["provider"]["sources"][2]["fields"]["preserveformatting"].is_string());
+
+    // The saved replacement is only valid under the rule its receipt records.
+    let saved = biblock_cli::proposal::list(&file)
+        .unwrap()
+        .remove(0)
+        .proposal;
+    assert!(saved.validate(id).is_ok());
+    let mut tampered = saved.clone();
+    tampered.after.fields.remove("volume");
+    assert!(tampered.validate(id).is_err());
+
+    typography_command("")
+        .args(["proposal", "adopt"])
+        .arg(&file)
+        .args(["--id", id, "--agent", "codex", "--reviewed"])
+        .assert()
+        .success();
+    assert_eq!(
+        fs::read_to_string(&file).unwrap().trim_end(),
+        PRESERVED_FORMATTED.trim_end()
+    );
+    assert!(read_lock(&file)["entries"]["synthetic"]["approval"].is_null());
+    typography_command("")
+        .args(["integrity", "status"])
+        .arg(&file)
+        .assert()
+        .code(3)
+        .stdout("valid\tsynthetic\tprovider\n");
+}
+
 fn mock_crossref(body: &'static str) -> String {
     mock_response("application/json", body)
 }

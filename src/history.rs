@@ -1224,7 +1224,10 @@ fn encode_source_fields(fields: &BTreeMap<String, String>) -> BTreeMap<String, s
     fields
         .iter()
         .map(|(field, value)| {
-            let encoded = if matches!(field.as_str(), "candidates" | "projection" | "signals") {
+            let encoded = if matches!(
+                field.as_str(),
+                "candidates" | "projection" | "signals" | "preserveformatting"
+            ) {
                 serde_json::from_str(value)
                     .unwrap_or_else(|_| serde_json::Value::String(value.clone()))
             } else {
