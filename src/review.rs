@@ -9,7 +9,9 @@ use sha2::{Digest, Sha256};
 use tiny_http::{Header, Method, Request, Response, Server, StatusCode};
 
 use crate::bibtex::{Record, parse};
-use crate::catalog::{BibliographicQuery, LiteratureIdentifier, title_search_query};
+use crate::catalog::{
+    BibliographicQuery, LiteratureIdentifier, changed_fields, preserving_record, title_search_query,
+};
 use crate::dedupe::{self, Similarity};
 use crate::history;
 use crate::integrity::{
@@ -143,7 +145,13 @@ struct FieldComparison {
     state: &'static str,
 }
 
-pub fn run(file: &Path, port: u16, open: bool, threshold: f64) -> Result<u8> {
+pub fn run(
+    file: &Path,
+    port: u16,
+    open: bool,
+    threshold: f64,
+    preserve_formatting: bool,
+) -> Result<u8> {
     state(file, threshold)?;
     let server = Server::http(("127.0.0.1", port))
         .map_err(|error| anyhow::anyhow!("could not start review server: {error}"))?;
@@ -187,7 +195,7 @@ pub fn run(file: &Path, port: u16, open: bool, threshold: f64) -> Result<u8> {
                 handle_approve(request, file, threshold)?
             }
             (&Method::Post, value) if value == candidates_path => {
-                handle_candidates(request, file, threshold, &mut drafts)?
+                handle_candidates(request, file, threshold, preserve_formatting, &mut drafts)?
             }
             (&Method::Post, value) if value == adopt_path => {
                 handle_adopt(request, file, threshold, &drafts)?
@@ -275,13 +283,21 @@ fn handle_candidates(
     mut request: Request,
     file: &Path,
     threshold: f64,
+    preserve_formatting: bool,
     drafts: &mut BTreeMap<String, ReviewDraft>,
 ) -> Result<()> {
     let input: CandidateRequest = match read_json(&mut request) {
         Ok(input) => input,
         Err(error) => return respond_text(request, StatusCode(400), &format!("{error:#}")),
     };
-    match search_candidates(file, &input.key, &input.provider, threshold, drafts) {
+    match search_candidates(
+        file,
+        &input.key,
+        &input.provider,
+        threshold,
+        preserve_formatting,
+        drafts,
+    ) {
         Ok(result) => respond_json(request, StatusCode(200), &result),
         Err(error) => respond_text(request, StatusCode(502), &format!("{error:#}")),
     }
@@ -417,6 +433,7 @@ fn search_candidates(
     key: &str,
     provider: &str,
     threshold: f64,
+    preserve_formatting: bool,
     drafts: &mut BTreeMap<String, ReviewDraft>,
 ) -> Result<CandidateResponse> {
     let source = history::hydrate_file(file)?;
@@ -426,7 +443,7 @@ fn search_candidates(
         .find(|record| !record.is_system() && record.entry_key == key)
         .with_context(|| format!("citation key not found: {key}"))?;
     let query = title_query(record)?;
-    let backend = providers::open(provider, None)?;
+    let backend = providers::open_with(provider, None, preserve_formatting)?;
     let search = backend.search(&query, 5)?;
     drafts.retain(|_, draft| draft.key != key || draft.provider != provider);
     let candidates = search
@@ -441,10 +458,14 @@ fn search_candidates(
             }
             let similarity = dedupe::literature_similarity(record, &fetched.record);
             let current = bibliographic_fields(&record.fields);
-            let proposed = adopted_bibliographic_fields(
-                &current,
-                &bibliographic_fields(&fetched.record.bibtex_fields()),
-            );
+            let proposed = if preserve_formatting {
+                bibliographic_fields(&preserving_record(record, &fetched.record).fields)
+            } else {
+                adopted_bibliographic_fields(
+                    &current,
+                    &bibliographic_fields(&fetched.record.bibtex_fields()),
+                )
+            };
             let input = AdoptRequest {
                 key: key.to_owned(),
                 id: candidate.record.id.clone(),
@@ -452,7 +473,15 @@ fn search_candidates(
                 reviewer: None,
                 preview_hash: String::new(),
             };
-            let draft = prepare_candidate(&source, record, &input, threshold, &search, &fetched)?;
+            let draft = prepare_candidate(
+                &source,
+                record,
+                &input,
+                threshold,
+                &search,
+                &fetched,
+                preserve_formatting,
+            )?;
             let preview_hash = format!(
                 "{:x}",
                 Sha256::digest(serde_json::to_vec(&(
@@ -512,6 +541,7 @@ fn prepare_candidate(
     threshold: f64,
     search: &providers::FetchedSearch,
     fetched: &providers::FetchedRecord,
+    preserve_formatting: bool,
 ) -> Result<ReviewDraft> {
     let query = title_query(record)?;
     let candidate = search
@@ -544,8 +574,22 @@ fn prepare_candidate(
             threshold,
         }),
     )?;
-    let provider_source =
-        provenance::provider_source_with_evidence(fetched, None, Some(&selection_source.entry_key));
+    let selection_key = Some(selection_source.entry_key.as_str());
+    let (provider_source, mut fields, controlled) = if preserve_formatting {
+        let replacement = preserving_record(record, &fetched.record);
+        (
+            provenance::preserving_provider_source(record, fetched, None, selection_key),
+            changed_fields(record, &replacement),
+            // A preserving replacement never removes a field.
+            &[][..],
+        )
+    } else {
+        (
+            provenance::provider_source_with_evidence(fetched, None, selection_key),
+            fetched.record.bibtex_fields(),
+            CONTROLLED_FIELDS,
+        )
+    };
     let mut proposed = update_entry_fields_exact(
         expected,
         &input.key,
@@ -553,14 +597,13 @@ fn prepare_candidate(
         &std::collections::BTreeMap::new(),
         APPROVAL_FIELDS,
     )?;
-    let mut fields = fetched.record.bibtex_fields();
     fields.insert(SOURCE_FIELD.to_owned(), provider_source.entry_key.clone());
     proposed = update_entry_fields_exact(
         &proposed,
         &input.key,
         fetched.record.bibtex_type(),
         &fields,
-        CONTROLLED_FIELDS,
+        controlled,
     )?;
     let mut proposed_records = parse(&proposed)?;
     proposed = provenance::append_source(&proposed, &search_source, &proposed_records)?;
@@ -932,6 +975,48 @@ mod tests {
             revisions.values().next().unwrap()["operation"],
             "human-paste"
         );
+    }
+
+    #[test]
+    fn browser_candidate_removes_fields_only_without_preserve_formatting() {
+        let source = "@article{one, title={{Old Title}}, author={Doe, Jane}, pages={1--2}}\n";
+        let record = parse(source).unwrap().remove(0);
+        let response = br#"{"message":{"DOI":"10.5555/one","type":"journal-article","title":["Old Title"],"author":[{"family":"Doe","given":"Jane"}]}}"#;
+        let literature =
+            providers::record_from_evidence("crossref", "10.5555/one", response).unwrap();
+        let search = providers::FetchedSearch {
+            candidates: vec![crate::catalog::Candidate {
+                score: None,
+                record: literature.clone(),
+            }],
+            request_url: "https://example.com/search".to_owned(),
+            media_type: "application/json".to_owned(),
+            response: response.to_vec(),
+        };
+        let fetched = providers::FetchedRecord {
+            record: literature,
+            request_url: "https://example.com/works".to_owned(),
+            media_type: "application/json".to_owned(),
+            response: response.to_vec(),
+            request_method: "GET".to_owned(),
+            request_body_sha256: None,
+        };
+        let input = AdoptRequest {
+            key: "one".to_owned(),
+            id: "10.5555/one".to_owned(),
+            provider: "crossref".to_owned(),
+            reviewer: None,
+            preview_hash: String::new(),
+        };
+        for preserve in [false, true] {
+            let draft =
+                prepare_candidate(source, &record, &input, 0.9, &search, &fetched, preserve)
+                    .unwrap();
+            let entry = parse(&draft.proposed).unwrap().remove(0);
+            assert_eq!(entry.fields.contains_key("pages"), preserve);
+            let title = if preserve { "{Old Title}" } else { "Old Title" };
+            assert_eq!(entry.fields["title"], title);
+        }
     }
 
     #[test]

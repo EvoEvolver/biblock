@@ -21,10 +21,11 @@ pub struct CrossrefProvider {
     client: Client,
     base_url: Url,
     mailto: Option<String>,
+    clean: fn(&str) -> String,
 }
 
 impl CrossrefProvider {
-    pub fn new(mailto: Option<&str>) -> Result<Self> {
+    pub fn new(mailto: Option<&str>, preserve_formatting: bool) -> Result<Self> {
         let base_url = std::env::var("BIBLOCK_CROSSREF_API_BASE")
             .unwrap_or_else(|_| DEFAULT_BASE_URL.to_owned());
         let base_url = Url::parse(&base_url).context("invalid Crossref API base URL")?;
@@ -43,6 +44,11 @@ impl CrossrefProvider {
             client,
             base_url,
             mailto: mailto.map(str::to_owned),
+            clean: if preserve_formatting {
+                clean_markup_and_entities
+            } else {
+                clean_markup
+            },
         })
     }
 
@@ -103,7 +109,7 @@ impl LiteratureProvider for CrossrefProvider {
 
     fn lookup(&self, identifier: &LiteratureIdentifier) -> Result<FetchedRecord> {
         let (request_url, response) = self.get(self.works_url(Some(identifier.value()))?)?;
-        let record = record_from_response(&response)?;
+        let record = parse_singleton(&response, self.clean)?;
         Ok(FetchedRecord {
             record,
             request_url,
@@ -138,7 +144,7 @@ impl LiteratureProvider for CrossrefProvider {
             .into_iter()
             .map(|item| Candidate {
                 score: item.score,
-                record: item.work.into_record(self.name()),
+                record: item.work.into_record(self.name(), self.clean),
             })
             .collect();
         Ok(FetchedSearch {
@@ -151,9 +157,13 @@ impl LiteratureProvider for CrossrefProvider {
 }
 
 pub(crate) fn record_from_response(response: &[u8]) -> Result<LiteratureRecord> {
+    parse_singleton(response, clean_markup)
+}
+
+fn parse_singleton(response: &[u8], clean: fn(&str) -> String) -> Result<LiteratureRecord> {
     let response: SingletonResponse =
         serde_json::from_slice(response).context("invalid Crossref singleton response")?;
-    Ok(response.message.into_record("crossref"))
+    Ok(response.message.into_record("crossref", clean))
 }
 
 fn sanitized_url(mut url: Url) -> String {
@@ -239,7 +249,7 @@ struct CrossrefWork {
 }
 
 impl CrossrefWork {
-    fn into_record(self, provider: &str) -> LiteratureRecord {
+    fn into_record(self, provider: &str, clean: fn(&str) -> String) -> LiteratureRecord {
         let issued = self
             .published_print
             .or(self.published_online)
@@ -249,22 +259,19 @@ impl CrossrefWork {
             provider: provider.to_owned(),
             id: normalize_doi(&self.doi).to_owned(),
             record_type: self.record_type,
-            title: self.title.first().map(|value| clean_markup(value)),
+            title: self.title.first().map(|value| clean(value)),
             authors: self
                 .author
                 .into_iter()
-                .map(CrossrefContributor::into_contributor)
+                .map(|contributor| contributor.into_contributor(clean))
                 .collect(),
             editors: self
                 .editor
                 .into_iter()
-                .map(CrossrefContributor::into_contributor)
+                .map(|contributor| contributor.into_contributor(clean))
                 .collect(),
-            container_title: self
-                .container_title
-                .first()
-                .map(|value| clean_markup(value)),
-            publisher: self.publisher.map(|value| clean_markup(&value)),
+            container_title: self.container_title.first().map(|value| clean(value)),
+            publisher: self.publisher.map(|value| clean(&value)),
             issued,
             volume: self.volume,
             issue: self.issue,
@@ -289,14 +296,14 @@ struct CrossrefContributor {
 }
 
 impl CrossrefContributor {
-    fn into_contributor(self) -> Contributor {
+    fn into_contributor(self, clean: fn(&str) -> String) -> Contributor {
         Contributor {
             family: if self.family.is_empty() {
                 self.name.unwrap_or_default()
             } else {
-                clean_markup(&self.family)
+                clean(&self.family)
             },
-            given: self.given.map(|value| clean_markup(&value)),
+            given: self.given.map(|value| clean(&value)),
             orcid: self
                 .orcid
                 .map(|value| value.trim_start_matches("https://orcid.org/").to_owned()),
@@ -352,6 +359,10 @@ fn clean_markup(value: &str) -> String {
     output.trim().to_owned()
 }
 
+fn clean_markup_and_entities(value: &str) -> String {
+    crate::typography::plain_text(value).trim().to_owned()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -371,11 +382,20 @@ mod tests {
             }"#,
         )
         .unwrap();
-        let record = work.into_record("crossref");
+        let record = work.into_record("crossref", clean_markup);
         assert_eq!(record.id, "10.1000/Test");
         assert_eq!(record.title.as_deref(), Some("A useful result"));
         assert_eq!(record.issued.as_ref().map(|date| date.year), Some(2025));
         assert_eq!(record.bibtex_fields()["author"], "Doe, Jane");
+    }
+
+    #[test]
+    fn preserving_cleanup_keeps_character_references() {
+        let value = "<i>Salt</i> &amp; light &#233; & more";
+        assert_eq!(clean_markup_and_entities(value), "Salt & light é & more");
+        // The default projection is deliberately left as it was.
+        assert_eq!(clean_markup(value), value);
+        assert_eq!(clean_markup("Salt &amp; light"), "Salt  light");
     }
 
     #[test]
@@ -389,6 +409,6 @@ mod tests {
         let work: CrossrefWork =
             serde_json::from_str(r#"{"DOI":"10.1000/test","issued":{"date-parts":[[null]]}}"#)
                 .unwrap();
-        assert!(work.into_record("crossref").issued.is_none());
+        assert!(work.into_record("crossref", clean_markup).issued.is_none());
     }
 }

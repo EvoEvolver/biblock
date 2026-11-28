@@ -3,6 +3,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 use crate::bibtex::Record;
+use crate::typography;
 
 pub const PROVIDER_FIELD: &str = "bibprovider";
 pub const PROVIDER_ID_FIELD: &str = "bibproviderid";
@@ -296,6 +297,72 @@ pub fn proposed_record(current: &Record, proposed: &LiteratureRecord) -> Record 
     after
 }
 
+/// Build the replacement for `current`, with or without `--preserve-formatting`.
+pub fn replacement_record(
+    current: &Record,
+    proposed: &LiteratureRecord,
+    preserve_formatting: bool,
+) -> Record {
+    if preserve_formatting {
+        preserving_record(current, proposed)
+    } else {
+        proposed_record(current, proposed)
+    }
+}
+
+/// Like [`proposed_record`], but keep values that differ only typographically, keep
+/// fields the provider lacks, and clean new provider values for LaTeX.
+pub fn preserving_record(current: &Record, proposed: &LiteratureRecord) -> Record {
+    let mut after = current.clone();
+    after.entry_type = proposed.bibtex_type().to_owned();
+    for (field, value) in proposed.bibtex_fields() {
+        let value = match current.fields.get(&field) {
+            Some(existing) if typography::equivalent(&field, existing, &value) => existing.clone(),
+            _ => typography::sanitize(&field, &value),
+        };
+        after.fields.insert(field, value);
+    }
+    after
+}
+
+/// The provider-controlled fields that a replacement actually rewrites.
+pub fn changed_fields(current: &Record, replacement: &Record) -> BTreeMap<String, String> {
+    replacement
+        .fields
+        .iter()
+        .filter(|(field, value)| {
+            crate::provenance::CONTROLLED_FIELDS.contains(&field.as_str())
+                && current.fields.get(*field) != Some(*value)
+        })
+        .map(|(field, value)| (field.clone(), value.clone()))
+        .collect()
+}
+
+/// A provider-controlled field whose entry value is not the provider's value.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct PreservedField {
+    pub entry: String,
+    /// `None` when the provider record has no such field.
+    pub provider: Option<String>,
+}
+
+/// List where a preserving replacement departs from the provider projection.
+pub fn preserved_fields(
+    replacement: &Record,
+    provider: &LiteratureRecord,
+) -> BTreeMap<String, PreservedField> {
+    let mut provided = provider.bibtex_fields();
+    crate::provenance::CONTROLLED_FIELDS
+        .iter()
+        .filter_map(|field| {
+            let entry = replacement.fields.get(*field)?.clone();
+            let provider = provided.remove(*field);
+            (provider.as_ref() != Some(&entry))
+                .then(|| ((*field).to_owned(), PreservedField { entry, provider }))
+        })
+        .collect()
+}
+
 pub fn record_changes(current: &Record, proposed: &Record) -> Vec<FieldChange> {
     let mut output = Vec::new();
     if !current
@@ -367,6 +434,47 @@ mod tests {
         assert_eq!(fields["journal"], "A Journal");
         assert_eq!(fields[PROVIDER_FIELD], "test");
         assert_eq!(fields[PROVIDER_ID_FIELD], "work-1");
+    }
+
+    #[test]
+    fn preserving_replacement_never_removes_fields_and_lists_departures() {
+        let current = Record {
+            entry_type: "article".into(),
+            entry_key: "one".into(),
+            fields: BTreeMap::from([
+                ("title".into(), "{A Result}".into()),
+                ("volume".into(), "3".into()),
+                ("note".into(), "local".into()),
+            ]),
+        };
+        let provider = LiteratureRecord::from_bibtex_record(
+            "test",
+            "work-1",
+            &Record {
+                entry_type: "article".into(),
+                entry_key: "x".into(),
+                fields: BTreeMap::from([
+                    ("title".into(), "A result".into()),
+                    ("publisher".into(), "Salt & Light".into()),
+                ]),
+            },
+        );
+        assert!(
+            !proposed_record(&current, &provider)
+                .fields
+                .contains_key("volume")
+        );
+        let after = preserving_record(&current, &provider);
+        assert_eq!(after.fields["title"], "{A Result}");
+        assert_eq!(after.fields["volume"], "3");
+        assert_eq!(after.fields["note"], "local");
+        assert_eq!(after.fields["publisher"], "Salt \\& Light");
+        let departures = preserved_fields(&after, &provider);
+        assert_eq!(
+            departures.keys().collect::<Vec<_>>(),
+            ["publisher", "title", "volume"]
+        );
+        assert_eq!(departures["volume"].provider, None);
     }
 
     #[test]

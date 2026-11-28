@@ -114,6 +114,7 @@ dependencies = [
  "assert_cmd",
  "clap",
  "hostname",
+ "icu_normalizer",
  "percent-encoding",
  "predicates",
  "quick-xml",

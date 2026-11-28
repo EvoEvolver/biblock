@@ -149,6 +149,37 @@ Provider-controlled fields are replaced by the deterministic provider
 projection. Local fields such as `file`, `keywords`, `note`, and annotations are
 preserved.
 
+## Keep your own formatting
+
+By default a provider record replaces every provider-controlled field, and
+removes those the record lacks. To keep a hand-curated bibliography, pass
+`--preserve-formatting` to `source plan`, `match`, `verify`, `apply` or
+`propose`, or to `review`. Setting `BIBLOCK_PRESERVE_FORMATTING=true` does the same
+for all of them, including commands that `diagnosis` suggests.
+
+```sh
+biblock source verify references.bib --all --preserve-formatting
+```
+
+With the option:
+
+- A value is left as you wrote it when the provider differs only in grouping
+  braces, TeX accents versus Unicode letters, markup or entities, letter case,
+  spacing, straight versus curly quotes, TeX `--`, `---` and quote ligatures,
+  dashes in `pages` and `number`, or a trailing title asterisk or period. `url`,
+  `year`, `month`, `isbn` and `issn` are compared exactly.
+- A field is never removed because the provider record lacks it.
+- New and changed text values lose HTML, JATS and MathML tags, have entities
+  decoded, and have `& % # _ $` escaped. `$...$` math, `doi` and `url` are left
+  alone.
+- An entry that keeps a field the provider lacks is reported `valid`, not
+  `verified`, until a human approves it.
+
+The entry type still comes from the provider. A comparison is made per field, so a
+real change to one author or title word replaces that whole value. Preview and
+write with the same setting: a preview hash made with the option does not match a
+write without it. A saved proposal remembers its setting.
+
 ## Frozen provider proposals
 
 ```sh

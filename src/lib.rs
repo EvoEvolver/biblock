@@ -10,3 +10,4 @@ pub mod provenance;
 pub mod providers;
 pub mod resolver;
 pub mod review;
+pub mod typography;
